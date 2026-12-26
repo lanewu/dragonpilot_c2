@@ -136,6 +136,8 @@ class Controls:
 
 
     self.sm = sm
+    # An optional reminder must not affect required control subscriptions.
+    self.lead_alert_sm = messaging.SubMaster(['longitudinalPlanExt']) if sm is None else None
     if self.sm is None:
       ignore = ['testJoystick']
       if SIMULATION:
@@ -531,6 +533,12 @@ class Controls:
       self.cruise_mismatch_counter = self.cruise_mismatch_counter + 1 if cruise_mismatch else 0
       if self.cruise_mismatch_counter > int(6. / DT_CTRL):
         self.events.add(EventName.cruiseMismatch)
+
+    if self.lead_alert_sm is not None:
+      self.lead_alert_sm.update(0)
+      if (CS.vEgo < 0.2 and self.lead_alert_sm.all_checks() and
+          self.lead_alert_sm['longitudinalPlanExt'].leadStartAlert):
+        self.events.add(EventName.leadStartAlert)
 
     # Check for FCW
     stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25

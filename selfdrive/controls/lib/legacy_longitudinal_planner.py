@@ -17,7 +17,6 @@ from openpilot.selfdrive.legacy_modeld.constants import T_IDXS
 import cereal.messaging as messaging
 from cereal import log,car
 from openpilot.selfdrive.controls.lib.acm import ACM
-from openpilot.selfdrive.controls.lib.events import Events
 
 # MPC控制器基础参数
 LON_MPC_STEP = 0.2                   # MPC预测第一步时间间隔(s)，降低以提高控制精度
@@ -40,8 +39,6 @@ _A_TOTAL_MAX_V = [1.5, 2.0, 2.5]     # 不同速度下的最大合成加速度(m
                                      # 中速(15-30m/s): 2.0 m/s²
                                      # 高速(>30m/s): 2.5 m/s²
 _A_TOTAL_MAX_BP = [15., 30., 45.]    # 转弯工况加速度切换点速度阈值(m/s)
-
-EventName = car.CarEvent.EventName
 
 def get_max_accel(v_ego):
   return interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS)
@@ -93,7 +90,6 @@ class LongitudinalPlanner:
     - init_v: 初始速度
     - init_a: 初始加速度
     """
-    self.events = Events()  # 初始化事件管理器
     self.acm = ACM()
     self.acm_enabled = False
     self.acm_param = False
@@ -128,12 +124,11 @@ class LongitudinalPlanner:
     self.dp_long_use_df_tune_active = False
     self.dp_long_use_krkeegen_tune = False
     self.dp_long_use_krkeegen_tune_active = False
-    # 停车判定
-    self.lead_start_alert = False  # 前车起步提醒标志
-    self.lead_stopped_time = 0     # 前车停止时间
-    self.lead_started = False      # 前车起步状态
-    self.lead_start_threshold = 0.3  # 默认0.3 m/s
-    self.lead_stop_threshold = 3.0   # 默认3.0秒
+    self.lead_start_alert = False
+    self.lead_stopped_at = None
+    self.lead_stopped_distance = 0.0
+    self.lead_ready = False
+    self.lead_alert_until = 0.0
     self.desired_follow_distance = float('nan')  # 初始化为NaN表示无效值
 
   def read_param(self):
@@ -260,37 +255,38 @@ class LongitudinalPlanner:
     self.output_a_target = np.clip(output_a_target, accel_clip[0], accel_clip[1])
     self.prev_accel_clip = accel_clip
 
-    # 改进的前车状态检测逻辑
-    if self.lead_start_enabled and sm['radarState'].leadOne.status:
-            lead = sm['radarState'].leadOne
-            current_time = sm.logMonoTime['radarState'] / 1e9
-            v_ego = sm['carState'].vEgo
-            # 综合判定前车停止状态
-            is_stopped = (lead.vLead < 0.3 and
-                        lead.dRel < 30.0 and  # 距离阈值
-                        v_ego < 1.0)      # 自车速度限制 (修改为 1.0 m/s)
-            if is_stopped:
-                # 如果确认前车已停止，更新停止时间戳，并重置起步和提醒状态
-                # 仅在首次检测到停止或距离上次更新超过一定时间（例如0.5秒）时更新时间戳，避免频繁更新
-                if not self.lead_started or (current_time - self.lead_stopped_time) > 0.5:
-                   self.lead_stopped_time = current_time
-                self.lead_started = False
-                self.lead_start_alert = False
-            # 检测前车起步状态 (当前未记录为起步，且满足起步条件)
-            elif not self.lead_started and lead.vLead > self.lead_start_threshold and \
-                (current_time - self.lead_stopped_time) > self.lead_stop_threshold:
-                # 如果前车速度超过起步阈值，并且距离上次确认停止的时间超过停止阈值
-                self.lead_started = True      # 标记为已起步
-                self.lead_start_alert = True  # 标记本周期需要提醒
-                if hasattr(EventName, 'leadStartAlert'): # 触发事件
-                    self.events.add(EventName.leadStartAlert)
-            else:
-                # 如果不满足停止或起步条件，则本周期不提醒
-                self.lead_start_alert = False
-    else:
-        # 如果功能未启用或未检测到前车，则重置状态
-        self.lead_started = False
-        self.lead_start_alert = False
+    self.update_lead_start_alert(sm)
+
+  def update_lead_start_alert(self, sm):
+    lead = sm['radarState'].leadOne
+    cs = sm['carState']
+    now = sm.logMonoTime['radarState'] / 1e9
+    self.lead_start_alert = False
+    if (not self.lead_start_enabled or not sm.all_checks(service_list=['radarState']) or
+        not lead.status or not 2.0 < lead.dRel < 50.0 or cs.vEgo >= 0.2 or
+        cs.gearShifter in (car.CarState.GearShifter.park, car.CarState.GearShifter.reverse)):
+      self.lead_stopped_at = None
+      self.lead_ready = False
+      self.lead_alert_until = 0.0
+      return
+
+    if abs(lead.vLead) < min(0.3, self.lead_start_threshold):
+      if self.lead_stopped_at is None:
+        self.lead_stopped_at = now
+        self.lead_stopped_distance = lead.dRel
+      else:
+        self.lead_stopped_distance = min(self.lead_stopped_distance, lead.dRel)
+      self.lead_ready = now - self.lead_stopped_at >= self.lead_stop_threshold
+      self.lead_alert_until = 0.0
+      return
+
+    self.lead_stopped_at = None
+    if (self.lead_ready and
+        lead.vLead > self.lead_start_threshold and lead.dRel - self.lead_stopped_distance > 0.8):
+      self.lead_alert_until = now + 2.5
+      self.lead_ready = False
+
+    self.lead_start_alert = now < self.lead_alert_until
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
@@ -322,6 +318,7 @@ class LongitudinalPlanner:
     # 添加 ACM 状态
     longitudinalPlanExt.acmEnabled = self.acm_enabled
     longitudinalPlanExt.acmActive = self.acm.active
+    longitudinalPlanExt.leadStartAlert = self.lead_start_alert
     # 添加期望跟车距离
     longitudinalPlanExt.desiredFollowDistance = self.desired_follow_distance
 
