@@ -116,8 +116,18 @@ class CarController:
     self._last_bsm_poll_right = 0
     self._bsm_poll_interval = 1.0 / self._blindspot_rate  # 转换为秒
 
+    self.last_update_nanos = 0
+    self._jitter_issue_logged = False
 
   def update(self, CC, CS, now_nanos):
+    # Report control-loop delays without changing steering commands.
+    if self.last_update_nanos > 0:
+      elapsed_ms = (now_nanos - self.last_update_nanos) / 1e6
+      if elapsed_ms > 30 and not self._jitter_issue_logged:
+        cloudlog.warning(f"Toyota LKAS: control update interval {elapsed_ms:.2f} ms")
+      self._jitter_issue_logged = elapsed_ms > 30
+    self.last_update_nanos = now_nanos
+
     actuators = CC.actuators
     hud_control = CC.hudControl
     pcm_cancel_cmd = CC.cruiseControl.cancel
